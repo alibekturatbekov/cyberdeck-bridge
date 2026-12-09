@@ -1,13 +1,14 @@
 package com.cyberdeck.geminibridge
 
 import android.accessibilityservice.AccessibilityService
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import java.net.HttpURLConnection
-import java.net.URL
-import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class GeminiAccessibilityService : AccessibilityService() {
 
@@ -26,7 +27,7 @@ class GeminiAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        BridgeState.log("Служба автонажатия (Accessibility) подключена ✓")
+        BridgeState.log("Служба автоуправления Gemini подключена ✓")
         handler.post(tickRunnable)
     }
 
@@ -47,8 +48,9 @@ class GeminiAccessibilityService : AccessibilityService() {
         val stage = BridgeState.stage
         if (stage == BridgeState.AutoStage.IDLE) return
 
-        if (System.currentTimeMillis() - BridgeState.jobStartedAt > 90_000L) {
-            BridgeState.log("Таймаут ожидания Gemini (90 с)")
+        val now = System.currentTimeMillis()
+        if (now - BridgeState.jobStartedAt > 95_000L) {
+            BridgeState.log("Таймаут ожидания ответа Gemini (95 с)")
             BridgeState.resetAutomation()
             return
         }
@@ -60,21 +62,45 @@ class GeminiAccessibilityService : AccessibilityService() {
         }
 
         if (stage == BridgeState.AutoStage.WAITING_TO_SEND) {
+            if (now - BridgeState.jobStartedAt < 1300L) return
+
+            // Если Gemini прикрепил только картинку без текста — вписываем промпт сами
+            val edit = findEditText(root)
+            if (edit != null && BridgeState.promptInjectedAt == 0L) {
+                val cur = edit.text?.toString()?.trim() ?: ""
+                val isPlaceholder = cur.isEmpty() ||
+                    cur.equals("Ask Gemini", ignoreCase = true) ||
+                    cur.equals("Спросить Gemini", ignoreCase = true) ||
+                    cur.contains("Введите запрос", ignoreCase = true)
+                if (isPlaceholder) {
+                    val args = Bundle().apply {
+                        putCharSequence(
+                            AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                            BridgeState.activePrompt
+                        )
+                    }
+                    edit.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    BridgeState.promptInjectedAt = now
+                    BridgeState.log("Промпт вставлен в поле Gemini")
+                    return
+                }
+            }
+
+            if (BridgeState.promptInjectedAt > 0L && now - BridgeState.promptInjectedAt < 500L) return
+
             val sendBtn = findSendButton(root)
             if (sendBtn != null && sendBtn.isEnabled) {
-                if (System.currentTimeMillis() - BridgeState.jobStartedAt < 1200L) return
-                val clicked = clickNodeOrParent(sendBtn)
-                if (clicked) {
+                if (clickNodeOrParent(sendBtn)) {
                     BridgeState.stage = BridgeState.AutoStage.WAITING_FOR_RESPONSE
-                    BridgeState.sendClickedAt = System.currentTimeMillis()
+                    BridgeState.sendClickedAt = now
                     lastScrapedText = ""
                     stableSince = 0L
-                    BridgeState.log("Нажата кнопка «Отправить», ждём ответ Gemini...")
+                    BridgeState.log("Фото отправлено в Gemini, жду ответ...")
                 }
             }
         } else if (stage == BridgeState.AutoStage.WAITING_FOR_RESPONSE) {
-            val elapsedSinceSend = System.currentTimeMillis() - BridgeState.sendClickedAt
-            if (elapsedSinceSend < 2500L) return
+            if (now - BridgeState.sendClickedAt < 2500L) return
 
             if (hasStopButton(root)) {
                 stableSince = 0L
@@ -87,20 +113,54 @@ class GeminiAccessibilityService : AccessibilityService() {
             if (answer.length >= 2) {
                 if (answer != lastScrapedText) {
                     lastScrapedText = answer
-                    stableSince = System.currentTimeMillis()
+                    stableSince = now
                 } else {
-                    val stableMs = System.currentTimeMillis() - stableSince
-                    if ((hasActionButtons && stableMs >= 900L) || stableMs >= 2200L) {
+                    val stableMs = now - stableSince
+                    if ((hasActionButtons && stableMs >= 900L) || stableMs >= 2400L) {
                         val camIp = BridgeState.activeCamIp
+                        val c3Ip = BridgeState.c3Ip
+                        val pin = BridgeState.c3Pin
                         val jobId = BridgeState.activeJobId
+
                         BridgeState.lastResponseText = answer
                         BridgeState.resetAutomation()
-                        sendAnswerToCamera(camIp, jobId, answer)
+                        deliverAnswer(c3Ip, pin, camIp, jobId, answer)
                         performGlobalAction(GLOBAL_ACTION_HOME)
                     }
                 }
             }
         }
+    }
+
+    private fun deliverAnswer(c3Ip: String, pin: String, camIp: String, jobId: Int, answer: String) {
+        Thread {
+            val stamp = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+            val title = "AI $stamp"
+
+            if (c3Ip.isNotEmpty()) {
+                BridgeState.log("Отправляю ответ в локальный хост дисплея ($c3Ip)...")
+                val ok = DisplaySender.sendToDisplay(c3Ip, pin, title, answer)
+                BridgeState.log(if (ok) "Ответ доставлен на дисплей ✓" else "Не удалось отправить на дисплей ⚠")
+            } else {
+                BridgeState.log("IP дисплея ESP32-C3 не найден — ответ сохранён только в логе")
+            }
+
+            if (jobId > 0 && camIp.isNotEmpty()) {
+                DisplaySender.sendToCameraReply(camIp, jobId, answer)
+            }
+        }.start()
+    }
+
+    private fun findEditText(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.className?.toString()?.contains("EditText", ignoreCase = true) == true && node.isEditable) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findEditText(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun findSendButton(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
@@ -110,7 +170,7 @@ class GeminiAccessibilityService : AccessibilityService() {
         val viewId = node.viewIdResourceName?.lowercase() ?: ""
 
         val isSend = desc.contains("send") || desc.contains("отправить") ||
-            desc.contains("жіберу") || desc.contains("gönder") ||
+            desc.contains("жіберу") || desc.contains("жөнөтүү") || desc.contains("gönder") ||
             text == "send" || text == "отправить" ||
             viewId.endsWith("send_button") || viewId.contains("submit")
 
@@ -144,7 +204,8 @@ class GeminiAccessibilityService : AccessibilityService() {
         val desc = node.contentDescription?.toString()?.lowercase() ?: ""
         if (desc.contains("copy") || desc.contains("копировать") ||
             desc.contains("good response") || desc.contains("хороший ответ") ||
-            desc.contains("listen") || desc.contains("прослушать")
+            desc.contains("listen") || desc.contains("прослушать") ||
+            desc.contains("share") || desc.contains("поделиться")
         ) {
             return true
         }
@@ -158,10 +219,10 @@ class GeminiAccessibilityService : AccessibilityService() {
         val allTexts = mutableListOf<String>()
         collectTexts(root, allTexts)
 
-        val promptSnippet = prompt.takeLast(35).trim()
+        val promptSnippet = prompt.take(30).trim()
         val promptIdx = allTexts.indexOfLast {
-            it.contains(promptSnippet, ignoreCase = true) ||
-                it.contains("Ты — помощник портативного устройства", ignoreCase = true)
+            (promptSnippet.length >= 8 && it.contains(promptSnippet, ignoreCase = true)) ||
+                it.contains("Ответь коротко по-русски", ignoreCase = true)
         }
 
         val candidates = if (promptIdx >= 0 && promptIdx + 1 < allTexts.size) {
@@ -173,7 +234,7 @@ class GeminiAccessibilityService : AccessibilityService() {
         val ignored = setOf(
             "gemini", "ask gemini", "спросить gemini", "введите запрос",
             "show drafts", "показать черновики", "вы", "you", "new chat", "новый чат",
-            "gemini can make mistakes, so double-check it",
+            "thinking", "анализ", "gemini can make mistakes, so double-check it",
             "gemini может допускать ошибки, поэтому проверяйте его ответы."
         )
 
@@ -181,7 +242,8 @@ class GeminiAccessibilityService : AccessibilityService() {
             txt.length > 1 &&
                 txt.lowercase() !in ignored &&
                 !txt.startsWith("Ask Gemini", ignoreCase = true) &&
-                !txt.startsWith("Спросить Gemini", ignoreCase = true)
+                !txt.startsWith("Спросить Gemini", ignoreCase = true) &&
+                !txt.startsWith("gemini_capture", ignoreCase = true)
         }
 
         return filtered.joinToString("\n").trim()
@@ -189,9 +251,9 @@ class GeminiAccessibilityService : AccessibilityService() {
 
     private fun collectTexts(node: AccessibilityNodeInfo?, out: MutableList<String>) {
         if (node == null) return
-        val t = node.text?.toString()?.trim()
-        if (!t.isNullOrEmpty()) {
-            out.add(t)
+        if (node.className?.toString()?.contains("EditText", ignoreCase = true) != true) {
+            val t = node.text?.toString()?.trim()
+            if (!t.isNullOrEmpty()) out.add(t)
         }
         for (i in 0 until node.childCount) {
             collectTexts(node.getChild(i), out)
@@ -208,27 +270,5 @@ class GeminiAccessibilityService : AccessibilityService() {
             depth++
         }
         return false
-    }
-
-    private fun sendAnswerToCamera(camIp: String, jobId: Int, answer: String) {
-        Thread {
-            try {
-                val clean = answer.replace("**", "").replace("`", "").trim()
-                BridgeState.log("Отправляю ответ на дисплей (${clean.length} симв.)...")
-                val url = URL("http://$camIp/aireply?id=$jobId")
-                val conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.connectTimeout = 4000
-                conn.readTimeout = 4000
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
-                conn.outputStream.use { it.write(clean.toByteArray(StandardCharsets.UTF_8)) }
-                val code = conn.responseCode
-                conn.disconnect()
-                BridgeState.log(if (code == 200) "Ответ успешно доставлен на дисплей ✓" else "Ошибка доставки: HTTP $code")
-            } catch (e: Exception) {
-                BridgeState.log("Ошибка отправки ответа: ${e.message}")
-            }
-        }.start()
     }
 }
