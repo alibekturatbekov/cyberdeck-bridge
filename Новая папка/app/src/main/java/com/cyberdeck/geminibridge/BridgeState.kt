@@ -8,8 +8,13 @@ import java.util.concurrent.CopyOnWriteArrayList
 object BridgeState {
     @Volatile var camIp: String = ""
     @Volatile var c3Ip: String = ""
+    @Volatile var c3Pin: String = "1234"
+    @Volatile var defaultPrompt: String =
+        "Ответь коротко по-русски без Markdown и приветствий. Если на фото задача или вопрос — дай сначала итог, потом кратко шаги. Если текст — перепиши кратко."
+
     @Volatile var lastCamSeen: Long = 0L
     @Volatile var lastC3Seen: Long = 0L
+    @Volatile var lastPhotoId: Int = -1
 
     enum class AutoStage { IDLE, WAITING_TO_SEND, WAITING_FOR_RESPONSE }
 
@@ -19,6 +24,7 @@ object BridgeState {
     @Volatile var activePrompt: String = ""
     @Volatile var jobStartedAt: Long = 0L
     @Volatile var sendClickedAt: Long = 0L
+    @Volatile var promptInjectedAt: Long = 0L
     @Volatile var lastHandledJobId: Int = -1
     @Volatile var lastResponseText: String = ""
 
@@ -28,7 +34,7 @@ object BridgeState {
     fun log(msg: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         logs.add(0, "[$ts] $msg")
-        while (logs.size > 40) logs.removeAt(logs.size - 1)
+        while (logs.size > 60) logs.removeAt(logs.size - 1)
         onUpdate?.invoke()
     }
 
@@ -40,13 +46,15 @@ object BridgeState {
         activePrompt = prompt
         jobStartedAt = System.currentTimeMillis()
         sendClickedAt = 0L
+        promptInjectedAt = 0L
         stage = AutoStage.WAITING_TO_SEND
-        log("Задача #$jobId запущена в Gemini")
+        log("Запуск Gemini (job #$jobId)...")
     }
 
     fun resetAutomation() {
         stage = AutoStage.IDLE
         activeJobId = 0
+        promptInjectedAt = 0L
         onUpdate?.invoke()
     }
 }
