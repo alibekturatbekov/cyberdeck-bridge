@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -23,6 +24,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusView: TextView
     private lateinit var logView: TextView
+    private lateinit var pinEdit: EditText
+    private lateinit var promptEdit: EditText
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,9 +36,15 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
 
+        val sp = getSharedPreferences("bridge_cfg", MODE_PRIVATE)
+        BridgeState.c3Pin = sp.getString("c3_pin", "1234") ?: "1234"
+        sp.getString("prompt", null)?.takeIf { it.isNotBlank() }?.let {
+            BridgeState.defaultPrompt = it
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(36, 36, 36, 36)
+            setPadding(32, 32, 32, 32)
             setBackgroundColor(Color.parseColor("#0B1117"))
         }
 
@@ -44,20 +53,42 @@ class MainActivity : AppCompatActivity() {
             textSize = 18f
             setTextColor(Color.parseColor("#00E5A8"))
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, 0, 0, 24)
+            setPadding(0, 0, 0, 16)
         }
 
         statusView = TextView(this).apply {
-            textSize = 14f
+            textSize = 13f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#131D26"))
-            setPadding(24, 24, 24, 24)
+            setPadding(20, 20, 20, 20)
         }
 
-        val btnStart = Button(this).apply {
-            text = "1. Запустить фоновый сервер моста"
+        pinEdit = EditText(this).apply {
+            hint = "PIN дисплея ESP32-C3 (по умолчанию 1234)"
+            setText(BridgeState.c3Pin)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+        }
+
+        promptEdit = EditText(this).apply {
+            hint = "Промпт для Gemini"
+            setText(BridgeState.defaultPrompt)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            maxLines = 3
+        }
+
+        val btnSaveAndScan = Button(this).apply {
+            text = "1. Сохранить и найти устройства"
             setOnClickListener {
-                startBridgeService()
+                BridgeState.c3Pin = pinEdit.text.toString().trim()
+                val p = promptEdit.text.toString().trim()
+                if (p.isNotEmpty()) BridgeState.defaultPrompt = p
+                sp.edit()
+                    .putString("c3_pin", BridgeState.c3Pin)
+                    .putString("prompt", BridgeState.defaultPrompt)
+                    .apply()
+                startBridgeAction(CyberdeckBridgeService.ACTION_SCAN_NOW)
                 refreshUi()
             }
         }
@@ -70,7 +101,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnOverlay = Button(this).apply {
-            text = "3. Разрешить запуск поверх окон (из кармана)"
+            text = "3. Разрешить запуск поверх окон"
             setOnClickListener {
                 val intent = Intent(
                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -80,25 +111,35 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val btnTestDisplay = Button(this).apply {
+            text = "4. Тест отправки на дисплей"
+            setOnClickListener {
+                startBridgeAction(CyberdeckBridgeService.ACTION_TEST_DISPLAY)
+            }
+        }
+
         logView = TextView(this).apply {
             textSize = 12f
             setTextColor(Color.parseColor("#9FB3C2"))
-            setPadding(8, 20, 8, 8)
+            setPadding(8, 16, 8, 8)
         }
 
         val scroll = ScrollView(this).apply { addView(logView) }
 
         root.addView(title)
         root.addView(statusView)
-        root.addView(btnStart)
+        root.addView(pinEdit)
+        root.addView(promptEdit)
+        root.addView(btnSaveAndScan)
         root.addView(btnAcc)
         root.addView(btnOverlay)
+        root.addView(btnTestDisplay)
         root.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ))
 
         setContentView(root)
-        startBridgeService()
+        startBridgeAction(null)
     }
 
     override fun onResume() {
@@ -112,8 +153,9 @@ class MainActivity : AppCompatActivity() {
         BridgeState.onUpdate = null
     }
 
-    private fun startBridgeService() {
+    private fun startBridgeAction(action: String?) {
         val intent = Intent(this, CyberdeckBridgeService::class.java)
+        if (action != null) intent.action = action
         ContextCompat.startForegroundService(this, intent)
     }
 
@@ -134,18 +176,18 @@ class MainActivity : AppCompatActivity() {
     private fun refreshUi() {
         val now = System.currentTimeMillis()
         val camOnline = BridgeState.camIp.isNotEmpty() && (now - BridgeState.lastCamSeen < 25_000L)
-        val c3Online = BridgeState.c3Ip.isNotEmpty() && (now - BridgeState.lastC3Seen < 30_000L)
+        val c3Online = BridgeState.c3Ip.isNotEmpty() && (now - BridgeState.lastC3Seen < 45_000L)
         val accOk = isAccessibilityEnabled(this)
         val overlayOk = Settings.canDrawOverlays(this)
 
         statusView.text = buildString {
-            appendLine("ESP32-CAM: ${if (camOnline) "ONLINE (${BridgeState.camIp})" else "ожидание подключения..."}")
-            appendLine("ESP32-C3:  ${if (c3Online) "ONLINE (${BridgeState.c3Ip})" else "ожидание подключения..."}")
-            appendLine("Автонажатие Gemini: ${if (accOk) "ВКЛЮЧЕНО ✓" else "ВЫКЛЮЧЕНО ⚠"}")
-            appendLine("Поверх других окон: ${if (overlayOk) "РАЗРЕШЕНО ✓" else "НЕ РАЗРЕШЕНО ⚠"}")
+            appendLine("ESP32-CAM: ${if (camOnline) "ONLINE (${BridgeState.camIp}, кадр #${BridgeState.lastPhotoId})" else "поиск..."}")
+            appendLine("ESP32-C3:  ${if (c3Online) "ONLINE (${BridgeState.c3Ip})" else "поиск..."}")
+            appendLine("Accessibility: ${if (accOk) "ВКЛЮЧЕНО ✓" else "ВЫКЛЮЧЕНО ⚠"} | Поверх окон: ${if (overlayOk) "ДА ✓" else "НЕТ ⚠"}")
+            appendLine("Статус: ${BridgeState.stage}")
             if (BridgeState.lastResponseText.isNotEmpty()) {
                 appendLine("\nПоследний ответ ИИ:")
-                append(BridgeState.lastResponseText.take(240))
+                append(BridgeState.lastResponseText.take(220))
             }
         }
         logView.text = BridgeState.getLogsText()
